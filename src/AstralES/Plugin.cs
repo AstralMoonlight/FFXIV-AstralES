@@ -39,6 +39,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private readonly ICommandManager commands;
     private readonly IChatGui chat;
     private readonly IPluginLog log;
+    private readonly IFramework framework;
     private readonly Hook<ShowTooltipDelegate> showTooltip;
     private readonly Msq msq;
     private readonly AddonText addonText;
@@ -62,13 +63,14 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private bool stopped;
 
     public Plugin(IDalamudPluginInterface pluginInterface, IAddonLifecycle lifecycle, ICommandManager commands, IChatGui chat, IPluginLog log, IGameInteropProvider interop,
-        IClientState clientState, IDataManager data, ISeStringEvaluator evaluator, IToastGui toasts)
+        IClientState clientState, IDataManager data, ISeStringEvaluator evaluator, IToastGui toasts, IFramework framework)
     {
         this.lifecycle = lifecycle;
         this.commands = commands;
         this.chat = chat;
         this.log = log;
         this.pluginInterface = pluginInterface;
+        this.framework = framework;
         config = pluginInterface.GetPluginConfig() as Config ?? new Config();
 
         lifecycle.RegisterListener(AddonEvent.PreRequestedUpdate, AddonName, OnUpdate);
@@ -81,7 +83,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         addonText = new AddonText(interop, lifecycle, data, log, () => config.On(config.Interface), () => config.Diagnostics);
         msq = new Msq(lifecycle, chat, toasts, clientState, data, evaluator, log, config);
 
-        window = new ConfigWindow(config, pluginInterface);
+        window = new ConfigWindow(config, pluginInterface, ApplyOptions);
         windows.AddWindow(window);
         pluginInterface.UiBuilder.Draw += windows.Draw;
         pluginInterface.UiBuilder.OpenConfigUi += ToggleWindow;
@@ -94,6 +96,26 @@ public sealed unsafe class Plugin : IDalamudPlugin
     }
 
     private void ToggleWindow() => window.Toggle();
+
+    // "Aplicar": save, then put what is already on screen in the language now chosen. The windows
+    // are the game's, so they are changed on its own thread.
+    private void ApplyOptions()
+    {
+        pluginInterface.SavePluginConfig(config);
+
+        framework.RunOnFrameworkThread(() =>
+        {
+            try
+            {
+                addonText.Refresh();
+                msq.Refresh();
+            }
+            catch (Exception ex)
+            {
+                log.Error(ex, "Refreshing the open windows failed");
+            }
+        });
+    }
 
     private void OnCommand(string command, string args)
     {

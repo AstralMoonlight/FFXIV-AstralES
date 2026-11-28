@@ -1,10 +1,12 @@
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
 using Dalamud.Game;
 using Dalamud.Game.Addon.Lifecycle;
 using Dalamud.Game.Addon.Lifecycle.AddonArgTypes;
 using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
+using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Client.UI.Misc;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using Lumina.Excel;
@@ -56,6 +58,11 @@ public sealed unsafe class AddonText : IDisposable
     // English text of a macro-free row → its Spanish, for component labels.
     private readonly Dictionary<string, nint> byText = [];
 
+    // The way back, for "Aplicar" with the interface switched off: row → its Spanish as plain text,
+    // and the Spanish of a component label → its English bytes.
+    private readonly Dictionary<uint, string> spanishText = [];
+    private readonly Dictionary<string, byte[]> fromSpanish = [];
+
     public AddonText(IGameInteropProvider interop, IAddonLifecycle lifecycle, IDataManager data, IPluginLog log, Func<bool> enabled, Func<bool> diagnostics)
     {
         this.diagnostics = diagnostics;
@@ -86,15 +93,17 @@ public sealed unsafe class AddonText : IDisposable
             if (!spanish.TryGetValue(English(row), out var es) || es == English(row))
                 continue;
 
-            var bytes = ReadOnlySeString.FromMacroString(es, default).Data.Span;
+            var seString = ReadOnlySeString.FromMacroString(es, default);
+            var bytes = seString.Data.Span;
             var pointer = Marshal.AllocHGlobal(bytes.Length + 1);
             bytes.CopyTo(new Span<byte>((void*)pointer, bytes.Length));
             ((byte*)pointer)[bytes.Length] = 0;
             rows[row.RowId] = pointer;
             english[row.RowId] = row.ReadStringColumn(0).ExtractText();
+            spanishText[row.RowId] = seString.ExtractText();
 
-            if (!English(row).Contains('<'))
-                byText.TryAdd(english[row.RowId], pointer);
+            if (!English(row).Contains('<') && byText.TryAdd(english[row.RowId], pointer))
+                fromSpanish.TryAdd(spanishText[row.RowId], [.. Encoding.UTF8.GetBytes(english[row.RowId]), 0]);
         }
 
         log.Info($"Addon: {rows.Count} filas en español");
@@ -119,7 +128,7 @@ public sealed unsafe class AddonText : IDisposable
             if (addon is null)
                 return;
 
-            var swapped = Swap(&addon->UldManager, 0, false, args.AddonName);
+            var swapped = Swap(&addon->UldManager, 0, false, args.AddonName, true);
 
             if (type == AddonEvent.PostSetup && logged.Add(args.AddonName))
                 log.Info($"Addon: {args.AddonName}, {swapped} etiquetas en español");
@@ -132,7 +141,35 @@ public sealed unsafe class AddonText : IDisposable
         }
     }
 
-    private int Swap(AtkUldManager* uld, int depth, bool label, string addonName)
+    /// <summary>
+    /// "Aplicar": every window loaded right now (the HUD among them, which never closes) gets its
+    /// labels in the language the options now ask for. Text a window set from its own code stays
+    /// until the window is opened again.
+    /// </summary>
+    public void Refresh()
+    {
+        var manager = RaptureAtkUnitManager.Instance();
+
+        if (manager is null || failed)
+            return;
+
+        ref var loaded = ref manager->AllLoadedUnitsList;
+        var spanish = enabled();
+        var swapped = 0;
+
+        for (var i = 0; i < loaded.Count; i++)
+        {
+            var addon = loaded.Entries[i].Value;
+
+            if (addon is not null)
+                swapped += Swap(&addon->UldManager, 0, false, addon->NameString, spanish);
+        }
+
+        log.Info($"Addon: {swapped} etiquetas pasadas al {(spanish ? "español" : "inglés")} en {loaded.Count} ventanas abiertas");
+    }
+
+    // spanish: English labels become Spanish; otherwise Spanish labels go back to English.
+    private int Swap(AtkUldManager* uld, int depth, bool label, string addonName, bool spanish)
     {
         var swapped = 0;
 
@@ -154,18 +191,28 @@ public sealed unsafe class AddonText : IDisposable
 
                 var current = text->NodeText.StringPtr.AsReadOnlySeStringSpan().ExtractText();
 
-                if (known && current == english[text->TextId])
+                if (known && spanish && current == english[text->TextId])
                 {
                     text->SetText((byte*)rows[text->TextId]);
                     swapped++;
                 }
-                else if (label && text->TextId == 0 && byText.TryGetValue(current, out var pointer))
+                else if (known && !spanish && current == spanishText[text->TextId])
+                {
+                    text->SetText(hook.Original(RaptureTextModule.Instance(), text->TextId));
+                    swapped++;
+                }
+                else if (label && text->TextId == 0 && spanish && byText.TryGetValue(current, out var pointer))
                 {
                     text->SetText((byte*)pointer);
                     swapped++;
                 }
+                else if (label && text->TextId == 0 && !spanish && fromSpanish.TryGetValue(current, out var back))
+                {
+                    text->SetText(back);
+                    swapped++;
+                }
                 // What stays in English, and why: no row, another sheet, or text the window set itself.
-                else if (diagnostics() && current.Any(char.IsAsciiLetter)
+                else if (spanish && diagnostics() && current.Any(char.IsAsciiLetter)
                     && diagnosed.Add($"{addonName}|{node->NodeId}|{current}"))
                 {
                     log.Info($"[diag] {addonName} nodo {node->NodeId}: TextId={text->TextId} hoja={text->SheetType} \"{current}\"");
@@ -177,7 +224,7 @@ public sealed unsafe class AddonText : IDisposable
                 var component = ((AtkComponentNode*)node)->Component;
                 var isLabel = component->GetComponentType() is ComponentType.Button or ComponentType.CheckBox
                     or ComponentType.RadioButton or ComponentType.DropDownList or ComponentType.HoldButton;
-                swapped += Swap(&component->UldManager, depth + 1, isLabel, addonName);
+                swapped += Swap(&component->UldManager, depth + 1, isLabel, addonName, spanish);
             }
         }
 

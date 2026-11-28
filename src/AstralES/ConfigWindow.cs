@@ -10,7 +10,8 @@ namespace AstralES;
 
 /// <summary>
 /// /astrales: one switch per kind of text, so a player can keep, say, the quests and the action
-/// tooltips in Spanish and the windows in English. Each click saves at once.
+/// tooltips in Spanish and the windows in English. The switches change a draft; "Aplicar" saves it
+/// and refreshes what is on screen.
 /// <para>
 /// Graphite panels and one lime accent that means "on"; each switch is a full-width row with the
 /// state written at its right, in the game's own condensed face (nothing is shipped).
@@ -27,56 +28,72 @@ public sealed class ConfigWindow : Window, IDisposable
     private static readonly Vector4 TextDim = Hex(0xB5AFA4);
     private static readonly Vector4 Muted = Hex(0x8A857C);
     private static readonly Vector4 Accent = Hex(0xB6FF5C);
+    private static readonly Vector4 OnAccent = Hex(0x16240A);
     private const float Rounding = 4f;
 
     private readonly Config config;
-    private readonly IDalamudPluginInterface pluginInterface;
+    private readonly Action apply;
     private readonly IFontHandle label;
+    private Config draft;
     private IDisposable? colours;
     private IDisposable? styles;
 
-    public ConfigWindow(Config config, IDalamudPluginInterface pluginInterface)
+    public ConfigWindow(Config config, IDalamudPluginInterface pluginInterface, Action apply)
         : base("AstralES###astrales-config")
     {
         this.config = config;
-        this.pluginInterface = pluginInterface;
+        this.apply = apply;
+        draft = config.Clone();
         label = pluginInterface.UiBuilder.FontAtlas.NewGameFontHandle(new GameFontStyle(GameFontFamilyAndSize.TrumpGothic184));
 
-        Size = new Vector2(440, 640);
+        Size = new Vector2(440, 700);
         SizeCondition = ImGuiCond.FirstUseEver;
     }
 
+    // Changes left without "Aplicar" are dropped when the window closes.
+    public override void OnOpen() => draft = config.Clone();
+
     public override void Draw()
     {
-        Switch("Traducción al español", ref config.Enabled);
+        Switch("Traducción al español", ref draft.Enabled);
         Hint("Apagado, todo queda en inglés sin tocar lo que elegiste abajo.");
 
-        using (ImRaii.Disabled(!config.Enabled))
+        using (ImRaii.Disabled(!draft.Enabled))
         {
             Heading("Combate");
-            Switch("Habilidades y rasgos", ref config.Actions);
+            Switch("Habilidades y rasgos", ref draft.Actions);
             Hint("El tooltip de cada acción y rasgo.");
-            Switch("Estados", ref config.Statuses);
+            Switch("Estados", ref draft.Statuses);
             Hint("Buffs y debuffs al pasar el mouse.");
 
             Heading("Historia");
-            Switch("Misiones e historia", ref config.Story);
+            Switch("Misiones e historia", ref draft.Story);
             Hint("Diálogos, cinemáticas, Journal, Duty List, frases de combate y eventos.");
 
             Heading("Interfaz");
-            Switch("Ventanas y menús", ref config.Interface);
+            Switch("Ventanas y menús", ref draft.Interface);
             Hint("Títulos, botones, opciones, System Configuration y las ayudas del menú principal.");
-            Switch("Mensajes del sistema", ref config.System);
+            Switch("Mensajes del sistema", ref draft.System);
             Hint("Los avisos del chat y los que salen en el centro de la pantalla.");
         }
 
+        ImGui.Spacing();
+        ImGui.Spacing();
+        var pending = !draft.SameChoices(config);
+
+        if (ApplyButton(pending))
+        {
+            config.CopyChoices(draft);
+            apply();
+        }
+
+        Hint(pending
+            ? "Hay cambios sin aplicar."
+            : "Al aplicar cambian las ventanas abiertas; los diálogos y menús de NPC, al volver a abrirlos.");
+
         Heading("Avanzado");
         Switch("Diagnóstico en /xllog", ref config.Diagnostics);
-        Hint("Anota cada texto que llega, para reportar lo que sale en inglés. No se guarda.");
-
-        ImGui.Spacing();
-        ImGui.Spacing();
-        Hint("Lo que ya está en pantalla cambia al volver a abrirlo.");
+        Hint("Anota cada texto que llega, para reportar lo que sale en inglés. Se activa al instante y no se guarda.");
     }
 
     /// <summary>Palette and spacing around this window only, so Dalamud's own windows keep theirs.</summary>
@@ -122,10 +139,7 @@ public sealed class ConfigWindow : Window, IDisposable
         var max = min + new Vector2(width, height);
 
         if (ImGui.InvisibleButton($"##{text}", new Vector2(width, height)))
-        {
             value = !value;
-            pluginInterface.SavePluginConfig(config);
-        }
 
         var draw = ImGui.GetWindowDrawList();
         var fill = ImGui.IsItemHovered() ? SurfaceHover : value ? Surface : Panel;
@@ -141,6 +155,29 @@ public sealed class ConfigWindow : Window, IDisposable
             draw.AddText(new Vector2(min.X + 14, y), U(value ? Text : TextDim), text);
             draw.AddText(new Vector2(max.X - ImGui.CalcTextSize(state).X - 12, y), U(value ? Accent : Muted), state);
         }
+    }
+
+    /// <summary>Solid lime while there is something to apply, a flat dimmed bar (and no click) when not.</summary>
+    private bool ApplyButton(bool pending)
+    {
+        var width = Math.Max(ImGui.GetContentRegionAvail().X, 1f);
+        var height = ImGui.GetFrameHeight() + 12;
+        var min = ImGui.GetCursorScreenPos();
+        var max = min + new Vector2(width, height);
+
+        var pressed = ImGui.InvisibleButton("##aplicar", new Vector2(width, height)) && pending;
+        var fill = !pending ? Panel : ImGui.IsItemHovered() ? Vector4.Lerp(Accent, Text, 0.25f) : Accent;
+        var draw = ImGui.GetWindowDrawList();
+
+        draw.AddRectFilled(min, max, U(fill), Rounding);
+
+        using (Font())
+        {
+            var size = ImGui.CalcTextSize("APLICAR");
+            draw.AddText(min + ((max - min - size) / 2), U(pending ? OnAccent : Muted), "APLICAR");
+        }
+
+        return pressed;
     }
 
     /// <summary>A lime tick, the title in capitals and a hairline to the edge: what separates the groups.</summary>

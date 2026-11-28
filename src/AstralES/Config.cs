@@ -29,9 +29,22 @@ public sealed class Config : IPluginConfiguration
     /// <summary>System messages in the chat and the toasts in the middle of the screen.</summary>
     public bool System = true;
 
-    /// <summary>Not saved: /xllog fills up fast, so it starts off every session.</summary>
+    /// <summary>Not saved: /xllog fills up fast, so it starts off every session. Acts at once, without "Aplicar".</summary>
     [NonSerialized]
     public bool Diagnostics;
 
     public bool On(bool category) => Enabled && category;
+
+    // The switches that wait for "Aplicar". Private, so Dalamud does not save it twice.
+    private (bool, bool, bool, bool, bool, bool) Choices
+    {
+        get => (Enabled, Actions, Statuses, Story, Interface, System);
+        set => (Enabled, Actions, Statuses, Story, Interface, System) = value;
+    }
+
+    public Config Clone() => (Config)MemberwiseClone();
+
+    public bool SameChoices(Config other) => Choices == other.Choices;
+
+    public void CopyChoices(Config other) => Choices = other.Choices;
 }

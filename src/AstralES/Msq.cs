@@ -80,6 +80,10 @@ public sealed unsafe class Msq : IDisposable
     // Spanish already written into a subtitle node: the next frame finds it there and must not report it.
     private readonly HashSet<string> drawn = [];
 
+    // Duty list and journal entries this class replaced, with the English that was there: "Aplicar"
+    // puts it back. The game rewrites these arrays only when a quest changes.
+    private readonly Dictionary<(StringArrayType Array, int Index), (byte[] English, byte[] Spanish)> replaced = [];
+
     public Msq(IAddonLifecycle lifecycle, IChatGui chat, IToastGui toasts, IClientState clientState, IDataManager data, ISeStringEvaluator evaluator,
         IPluginLog log, Config config)
     {
@@ -239,7 +243,8 @@ public sealed unsafe class Msq : IDisposable
 
         try
         {
-            var strings = AtkStage.Instance()->GetStringArrayData(Arrays[args.AddonName]);
+            var array = Arrays[args.AddonName];
+            var strings = AtkStage.Instance()->GetStringArrayData(array);
 
             for (var i = 0; strings is not null && i < strings->Size; i++)
             {
@@ -250,16 +255,24 @@ public sealed unsafe class Msq : IDisposable
 
                 var text = value.AsReadOnlySeStringSpan().ExtractText();
                 var plain = Normalize(text);
+                byte[]? written = null;
 
                 if (config.Diagnostics && plain.Any(char.IsLetter))
                     Report($"[diag] {args.AddonName} arreglo[{i}]: {value.AsReadOnlySeStringSpan().ToMacroString()}");
 
-                // managed: the array keeps its own copy; suppressUpdates: we are already inside the update.
                 if (Find(plain, story, windows, out var spanish))
-                    strings->SetValue(i, spanish.Data.Span, false, true, true);
+                    written = spanish.Data.ToArray();
                 // Kill objectives carry their count in the same string: "Slay ground squirrels. 0/3".
                 else if (Counter.Match(text) is { Success: true } counter && Find(Normalize(text[..counter.Index]), story, windows, out spanish))
-                    strings->SetValue(i, ReadOnlySeString.FromMacroString(spanish.ToMacroString() + counter.Value).Data.Span, false, true, true);
+                    written = ReadOnlySeString.FromMacroString(spanish.ToMacroString() + counter.Value).Data.ToArray();
+
+                if (written is null)
+                    continue;
+
+                replaced[(array, i)] = (value.AsReadOnlySeStringSpan().Data.ToArray(), written);
+
+                // managed: the array keeps its own copy; suppressUpdates: we are already inside the update.
+                strings->SetValue(i, written, false, true, true);
             }
         }
         catch (Exception ex)
@@ -267,6 +280,35 @@ public sealed unsafe class Msq : IDisposable
             if (reported.Add("array-error"))
                 log.Error(ex, "Duty list / journal translation failed");
         }
+    }
+
+    /// <summary>
+    /// "Aplicar": the duty list and the journal go back to the English they had, and are told to
+    /// update, so <see cref="OnArrayUpdate"/> translates again whatever the options still want.
+    /// </summary>
+    public void Refresh()
+    {
+        foreach (var array in Arrays.Values.Distinct())
+        {
+            var strings = AtkStage.Instance()->GetStringArrayData(array);
+
+            if (strings is null || strings->Size == 0)
+                continue;
+
+            foreach (var ((type, i), (english, spanish)) in replaced)
+            {
+                // Only where our Spanish is still there: the game may have written something new since.
+                if (type == array && i < strings->Size && strings->StringArray[i].Value is not null
+                    && strings->StringArray[i].AsReadOnlySeStringSpan().Data.SequenceEqual(spanish))
+                    strings->SetValue(i, english, false, true, true);
+            }
+
+            // Rewriting one entry, without suppressing updates, is what makes the windows read the array again.
+            if (strings->StringArray[0].Value is not null)
+                strings->SetValue(0, strings->StringArray[0].AsReadOnlySeStringSpan().Data.ToArray(), false, true, false);
+        }
+
+        replaced.Clear();
     }
 
     // System messages in the chat (LogMessage rows: "You have been eliminated and sent to spectator
