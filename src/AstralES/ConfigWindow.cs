@@ -89,7 +89,7 @@ public sealed class ConfigWindow : Window, IDisposable
 
         Hint(pending
             ? "Hay cambios sin aplicar."
-            : "Al aplicar cambian las ventanas abiertas; los diálogos y menús de NPC, al volver a abrirlos.");
+            : "Al aplicar cambian las ventanas abiertas; los diálogos y menús de NPC, al volver a abrirlos. Si algo sigue en el idioma anterior, reinicia el juego.");
 
         Heading("Avanzado");
         Switch("Diagnóstico en /xllog", ref config.Diagnostics);
@@ -157,7 +157,10 @@ public sealed class ConfigWindow : Window, IDisposable
         }
     }
 
-    /// <summary>Solid lime while there is something to apply, a flat dimmed bar (and no click) when not.</summary>
+    /// <summary>
+    /// Solid lime while there is something to apply, a flat dimmed bar when not. It still works
+    /// then: applying again refreshes the open windows with the current choices.
+    /// </summary>
     private bool ApplyButton(bool pending)
     {
         var width = Math.Max(ImGui.GetContentRegionAvail().X, 1f);
@@ -165,8 +168,9 @@ public sealed class ConfigWindow : Window, IDisposable
         var min = ImGui.GetCursorScreenPos();
         var max = min + new Vector2(width, height);
 
-        var pressed = ImGui.InvisibleButton("##aplicar", new Vector2(width, height)) && pending;
-        var fill = !pending ? Panel : ImGui.IsItemHovered() ? Vector4.Lerp(Accent, Text, 0.25f) : Accent;
+        var pressed = ImGui.InvisibleButton("##aplicar", new Vector2(width, height));
+        var hovered = ImGui.IsItemHovered();
+        var fill = pending ? hovered ? Vector4.Lerp(Accent, Text, 0.25f) : Accent : hovered ? SurfaceHover : Panel;
         var draw = ImGui.GetWindowDrawList();
 
         draw.AddRectFilled(min, max, U(fill), Rounding);

@@ -52,6 +52,11 @@ public sealed unsafe class AddonText : IDisposable
     // Row → Spanish bytes in native memory. Never freed: the game keeps the pointers it was given.
     private readonly Dictionary<uint, nint> rows = [];
 
+    // Row → both texts as bytes. Each buffer above has room for either: some windows keep the
+    // pointer they got (the Party Finder's "High-end Duty"), so "Aplicar" rewrites the buffer in
+    // place and what they kept follows the interface switch.
+    private readonly Dictionary<uint, (byte[] Spanish, byte[] English)> texts = [];
+
     // Row → its English as plain text, to tell a layout label from text the window set itself.
     private readonly Dictionary<uint, string> english = [];
 
@@ -94,11 +99,11 @@ public sealed unsafe class AddonText : IDisposable
                 continue;
 
             var seString = ReadOnlySeString.FromMacroString(es, default);
-            var bytes = seString.Data.Span;
-            var pointer = Marshal.AllocHGlobal(bytes.Length + 1);
-            bytes.CopyTo(new Span<byte>((void*)pointer, bytes.Length));
-            ((byte*)pointer)[bytes.Length] = 0;
+            var both = (Spanish: seString.Data.ToArray(), English: row.ReadStringColumn(0).Data.ToArray());
+            var pointer = Marshal.AllocHGlobal(Math.Max(both.Spanish.Length, both.English.Length) + 1);
+            Write(pointer, enabled() ? both.Spanish : both.English);
             rows[row.RowId] = pointer;
+            texts[row.RowId] = both;
             english[row.RowId] = row.ReadStringColumn(0).ExtractText();
             spanishText[row.RowId] = seString.ExtractText();
 
@@ -156,6 +161,8 @@ public sealed unsafe class AddonText : IDisposable
         ref var loaded = ref manager->AllLoadedUnitsList;
         var spanish = enabled();
         var swapped = 0;
+
+        WriteAll(spanish);
 
         for (var i = 0; i < loaded.Count; i++)
         {
@@ -231,6 +238,18 @@ public sealed unsafe class AddonText : IDisposable
         return swapped;
     }
 
+    private void WriteAll(bool spanish)
+    {
+        foreach (var (row, (es, en)) in texts)
+            Write(rows[row], spanish ? es : en);
+    }
+
+    private static void Write(nint pointer, byte[] bytes)
+    {
+        bytes.CopyTo(new Span<byte>((void*)pointer, bytes.Length));
+        ((byte*)pointer)[bytes.Length] = 0;
+    }
+
     private static string English(RawRow row) => row.ReadStringColumn(0).ToMacroString().Replace("\r", "").Replace("\n", "<br>");
 
     private byte* Detour(RaptureTextModule* module, uint id) =>
@@ -240,5 +259,8 @@ public sealed unsafe class AddonText : IDisposable
     {
         lifecycle.UnregisterListener(OnSetup);
         hook.Dispose();
+
+        // The buffers outlive the plugin: whatever the game kept shows English once it is gone.
+        WriteAll(false);
     }
 }
