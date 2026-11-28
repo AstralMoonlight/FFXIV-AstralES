@@ -21,6 +21,18 @@ def macros(t):
     t = t.replace('\\<', '')
     return sorted(m for m in re.findall(r'<(/?[a-zA-Z][a-zA-Z0-9]*|--)[(>]', t) if m != 'if')
 
+# Every "<name(" must close with ")>": "<ennoun(Item,2,38400,1,1) y" broke the plugin's whole table (2026-11-13).
+def unclosed(t):
+    t = t.replace('\\<', '').replace('\\(', '').replace('\\)', '')
+    for m in re.finditer(r'<[a-zA-Z][a-zA-Z0-9]*\(', t):
+        depth, i = 1, m.end()
+        while i < len(t) and depth:
+            depth += {'(': 1, ')': -1}.get(t[i], 0)
+            i += 1
+        if depth or t[i:i + 1] != '>':
+            return True
+    return False
+
 def emotes(t):
     return sorted(re.findall(r'(?<![\w<])/[a-z]+\b', t))
 
@@ -30,6 +42,8 @@ for k, _, text in en:
             problems.append(f'macros {k}: {macros(text)} != {macros(es[k])}')
         if emotes(text) != emotes(es[k]):
             problems.append(f'emotes {k}: {emotes(text)} != {emotes(es[k])}')
+        if unclosed(es[k]) and not unclosed(text):
+            problems.append(f'macro sin cerrar {k}')
         if '<if(' not in text and '<if(' in es[k] and 'gnum4' not in es[k]:
             problems.append(f'if nuevo sin gnum4 {k}')
 
