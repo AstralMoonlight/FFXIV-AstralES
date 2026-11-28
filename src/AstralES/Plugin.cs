@@ -4,6 +4,7 @@ using Dalamud.Game.Addon.Lifecycle;
 using Dalamud.Game.Addon.Lifecycle.AddonArgTypes;
 using Dalamud.Game.Command;
 using Dalamud.Hooking;
+using Dalamud.Interface.Windowing;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using Dalamud.Utility;
@@ -41,6 +42,10 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private readonly Hook<ShowTooltipDelegate> showTooltip;
     private readonly Msq msq;
     private readonly AddonText addonText;
+    private readonly IDalamudPluginInterface pluginInterface;
+    private readonly Config config;
+    private readonly WindowSystem windows = new("AstralES");
+    private readonly ConfigWindow window;
 
     // Each unknown line is logged once, so /xllog lists exactly what is left to translate.
     private readonly HashSet<string> reported = [];
@@ -53,16 +58,18 @@ public sealed unsafe class Plugin : IDalamudPlugin
     // ponytail: grows with each distinct tooltip text seen (a few KB per session); add an LRU if that ever matters.
     private readonly Dictionary<string, nint> nativeTexts = [];
 
-    private bool enabled = true;
-    private bool diagnostics;
+    // Set after an error in the action tooltip: it updates every frame, so it stops for the session.
+    private bool stopped;
 
-    public Plugin(IAddonLifecycle lifecycle, ICommandManager commands, IChatGui chat, IPluginLog log, IGameInteropProvider interop,
+    public Plugin(IDalamudPluginInterface pluginInterface, IAddonLifecycle lifecycle, ICommandManager commands, IChatGui chat, IPluginLog log, IGameInteropProvider interop,
         IClientState clientState, IDataManager data, ISeStringEvaluator evaluator, IToastGui toasts)
     {
         this.lifecycle = lifecycle;
         this.commands = commands;
         this.chat = chat;
         this.log = log;
+        this.pluginInterface = pluginInterface;
+        config = pluginInterface.GetPluginConfig() as Config ?? new Config();
 
         lifecycle.RegisterListener(AddonEvent.PreRequestedUpdate, AddonName, OnUpdate);
         lifecycle.RegisterListener(AddonEvent.PostRequestedUpdate, AddonName, OnDrawn);
@@ -71,31 +78,38 @@ public sealed unsafe class Plugin : IDalamudPlugin
             (nint)AtkTooltipManager.MemberFunctionPointers.ShowTooltip, OnShowTooltip);
         showTooltip.Enable();
 
-        addonText = new AddonText(interop, lifecycle, data, log, () => enabled, () => diagnostics);
-        msq = new Msq(lifecycle, chat, toasts, clientState, data, evaluator, log, () => enabled, () => diagnostics);
+        addonText = new AddonText(interop, lifecycle, data, log, () => config.On(config.Interface), () => config.Diagnostics);
+        msq = new Msq(lifecycle, chat, toasts, clientState, data, evaluator, log, config);
+
+        window = new ConfigWindow(config, pluginInterface);
+        windows.AddWindow(window);
+        pluginInterface.UiBuilder.Draw += windows.Draw;
+        pluginInterface.UiBuilder.OpenConfigUi += ToggleWindow;
+        pluginInterface.UiBuilder.OpenMainUi += ToggleWindow;
 
         commands.AddHandler(Command, new CommandInfo(OnCommand)
         {
-            HelpMessage = "Activa o desactiva la traducción. \"/astrales diag\" activa o desactiva el diagnóstico en /xllog.",
+            HelpMessage = "Abre las opciones: qué se traduce y qué queda en inglés. \"/astrales diag\" activa o desactiva el diagnóstico en /xllog.",
         });
     }
 
+    private void ToggleWindow() => window.Toggle();
+
     private void OnCommand(string command, string args)
     {
-        if (args.Trim() == "diag")
+        if (args.Trim() != "diag")
         {
-            diagnostics = !diagnostics;
-            chat.Print($"[AstralES] Diagnóstico {(diagnostics ? "activado: pasa el mouse por habilidades y estados o habla con alguien, y revisa /xllog" : "desactivado")}.");
+            ToggleWindow();
             return;
         }
 
-        enabled = !enabled;
-        chat.Print($"[AstralES] Traducción {(enabled ? "activada" : "desactivada")}. Vuelve a abrir el tooltip para verlo.");
+        config.Diagnostics = !config.Diagnostics;
+        chat.Print($"[AstralES] Diagnóstico {(config.Diagnostics ? "activado: pasa el mouse por habilidades y estados o habla con alguien, y revisa /xllog" : "desactivado")}.");
     }
 
     private void OnUpdate(AddonEvent type, AddonArgs args)
     {
-        if (!enabled)
+        if (stopped || !config.On(config.Actions))
             return;
 
         try
@@ -105,7 +119,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         catch (Exception ex)
         {
             // Runs on every update while the box is open: a throw would repeat forever, so stop instead.
-            enabled = false;
+            stopped = true;
             log.Error(ex, "Tooltip translation stopped after an error");
         }
     }
@@ -122,7 +136,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             if (value.Value is null)
                 continue;
 
-            if (diagnostics)
+            if (config.Diagnostics)
                 Diagnose($"ActionDetail[{i}]", value.AsReadOnlySeStringSpan().ToMacroString());
 
             var translated = Translate(value.AsReadOnlySeStringSpan());
@@ -142,14 +156,17 @@ public sealed unsafe class Plugin : IDalamudPlugin
     {
         try
         {
-            if (enabled && args is not null && type.HasFlag(AtkTooltipType.Text) && args->TextArgs.Text.Value is not null)
+            if (config.Enabled && args is not null && type.HasFlag(AtkTooltipType.Text) && args->TextArgs.Text.Value is not null)
             {
                 var text = args->TextArgs.Text.AsReadOnlySeStringSpan();
 
-                if (diagnostics)
+                if (config.Diagnostics)
                     Diagnose($"Tooltip({type})", text.ToMacroString());
 
-                if (Translate(text) is { } translated)
+                // The same tooltip shows statuses and the interface hints (main menu, online status).
+                var wanted = Spanish.IsInterface(text.ExtractText()) ? config.Interface : config.Statuses;
+
+                if (wanted && Translate(text) is { } translated)
                     args->TextArgs.Text = (byte*)Native(translated);
             }
         }
@@ -214,7 +231,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     // the window's own layout rather than from the string array.
     private void OnDrawn(AddonEvent type, AddonArgs args)
     {
-        if (!diagnostics)
+        if (!config.Diagnostics)
             return;
 
         var addon = (AtkUnitBase*)args.Addon.Address;
@@ -249,6 +266,11 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     public void Dispose()
     {
+        pluginInterface.UiBuilder.Draw -= windows.Draw;
+        pluginInterface.UiBuilder.OpenConfigUi -= ToggleWindow;
+        pluginInterface.UiBuilder.OpenMainUi -= ToggleWindow;
+        windows.RemoveAllWindows();
+        window.Dispose();
         showTooltip.Dispose();
         msq.Dispose();
         addonText.Dispose();

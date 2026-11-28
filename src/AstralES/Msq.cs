@@ -43,6 +43,7 @@ public sealed unsafe class Msq : IDisposable
 
     private static readonly Regex SpeakerPrefix = new(@"^\(-(.*?)-\)", RegexOptions.Compiled);
     private static readonly Regex Counter = new(@"\s+\d+/\d+$", RegexOptions.Compiled);
+    private static readonly Regex GlobalNumber = new(@"\bgnum(\d+)", RegexOptions.Compiled);
 
     private readonly IAddonLifecycle lifecycle;
     private readonly IChatGui chat;
@@ -51,15 +52,27 @@ public sealed unsafe class Msq : IDisposable
     private readonly IDataManager data;
     private readonly ISeStringEvaluator evaluator;
     private readonly IPluginLog log;
-    private readonly Func<bool> enabled;
-    private readonly Func<bool> diagnostics;
+    private readonly Config config;
 
-    // Resolved English (plain, normalised) → resolved Spanish. Speaker labels go in the same table.
+    // Resolved English (plain, normalised) → resolved Spanish. Speaker labels go in the same table;
+    // window labels (msq/ui) go in their own, since each follows its own switch in the options.
     private Dictionary<string, ReadOnlySeString>? table;
+    private Dictionary<string, ReadOnlySeString>? labels;
 
-    // Before login (title screen, character select) only the plain labels apply: they need no character.
+    // Before login (title screen, character select) only the plain ones apply: they need no character.
     private Dictionary<string, ReadOnlySeString>? lobby;
+    private Dictionary<string, ReadOnlySeString>? lobbyLabels;
     private readonly HashSet<string> reported = [];
+
+    // Global parameters the game has not set (gnum74 stays unset after login). The evaluator reads
+    // them as 0 but logs an error for each one, so Build writes the 0 in itself.
+    private readonly HashSet<int> unset = [];
+    private int globalCount;
+
+    // Lines that failed to evaluate in the last Build, the first of them, and how many Builds ran.
+    private int failures;
+    private string? firstFailure;
+    private int builds;
 
     // Spanish for AtkValues the game does not own, in native memory. Never freed: the window may keep the pointer.
     private readonly Dictionary<ReadOnlySeString, nint> native = [];
@@ -68,7 +81,7 @@ public sealed unsafe class Msq : IDisposable
     private readonly HashSet<string> drawn = [];
 
     public Msq(IAddonLifecycle lifecycle, IChatGui chat, IToastGui toasts, IClientState clientState, IDataManager data, ISeStringEvaluator evaluator,
-        IPluginLog log, Func<bool> enabled, Func<bool> diagnostics)
+        IPluginLog log, Config config)
     {
         this.lifecycle = lifecycle;
         this.chat = chat;
@@ -77,8 +90,7 @@ public sealed unsafe class Msq : IDisposable
         this.data = data;
         this.evaluator = evaluator;
         this.log = log;
-        this.enabled = enabled;
-        this.diagnostics = diagnostics;
+        this.config = config;
 
         // Every window: a line is recognised by its text, not by where it shows up, so the cutscene
         // subtitles, the answer lists and whatever else carries quest text are all covered.
@@ -93,30 +105,69 @@ public sealed unsafe class Msq : IDisposable
         clientState.Login += Reset;
     }
 
-    private void Reset() => table = null;
+    private void Reset() => table = labels = null;
+
+    /// <summary>
+    /// The Spanish of a resolved English text, looked up only in the tables the caller allows:
+    /// quest lines first, as before the split, then window labels.
+    /// </summary>
+    private bool Find(string plain, bool story, bool windows, out ReadOnlySeString spanish)
+    {
+        var (lines, ui) = Lookup();
+        spanish = default;
+        return (story && lines.TryGetValue(plain, out spanish)) || (windows && ui.TryGetValue(plain, out spanish));
+    }
 
     // Login fires on the loading screen, before the game fills the character's global parameters
     // (Grand Company ranks, gnum52–54): a table built then resolves them as 0, misses those lines
     // and floods /xllog with "uninitialized global parameter". Until then only the plain labels apply.
-    private Dictionary<string, ReadOnlySeString> Lookup()
+    private (Dictionary<string, ReadOnlySeString> Story, Dictionary<string, ReadOnlySeString> Labels) Lookup()
     {
-        if (table is not null)
-            return table;
+        if (table is not null && labels is not null)
+            return (table, labels);
 
         var module = RaptureTextModule.Instance();
 
         if (!clientState.IsLoggedIn || module is null)
-            return lobby ??= Plain([]);
+            return Lobby();
 
         ref var parameters = ref module->TextModule.MacroDecoder.GlobalParameters;
-        var ready = parameters.LongCount > 51 && parameters[51].Type != TextParameterType.Uninitialized;
 
-        return ready ? table = Build() : lobby ??= Plain([]);
+        if (parameters.LongCount <= 51 || parameters[51].Type == TextParameterType.Uninitialized)
+            return Lobby();
+
+        globalCount = (int)parameters.LongCount;
+        unset.Clear();
+
+        for (var i = 0; i < globalCount; i++)
+        {
+            if (parameters[i].Type == TextParameterType.Uninitialized)
+                unset.Add(i);
+        }
+
+        // Built once per login, even if it fails: a failure retried on every window, chat line and
+        // toast re-evaluated every line each time and dropped the game to 0 fps (2026-11-13).
+        try
+        {
+            table = Build();
+            labels = Plain([], true);
+        }
+        catch (Exception ex)
+        {
+            log.Error(ex, "MSQ: no se pudo armar la tabla; queda en inglés hasta el próximo inicio de sesión");
+            table ??= [];
+            labels ??= [];
+        }
+
+        return (table, labels);
     }
+
+    private (Dictionary<string, ReadOnlySeString>, Dictionary<string, ReadOnlySeString>) Lobby() =>
+        (lobby ??= Plain([], false), lobbyLabels ??= Plain([], true));
 
     private void OnAddon(AddonEvent type, AddonArgs args)
     {
-        if (!enabled())
+        if (!config.On(config.Story) && !config.On(config.Interface))
             return;
 
         try
@@ -132,7 +183,8 @@ public sealed unsafe class Msq : IDisposable
                 return;
 
             var values = (AtkValue*)address;
-            var lookup = Lookup();
+            var story = config.On(config.Story);
+            var windows = config.On(config.Interface);
 
             for (var i = 0; i < count; i++)
             {
@@ -148,10 +200,10 @@ public sealed unsafe class Msq : IDisposable
                 if (plain.Length == 0)
                     continue;
 
-                if (diagnostics() && plain.Any(char.IsLetter))
+                if (config.Diagnostics && plain.Any(char.IsLetter))
                     Report($"[diag] {args.AddonName}[{i}]: {text.ToMacroString()}");
 
-                if (lookup.TryGetValue(plain, out var spanish))
+                if (Find(plain, story, windows, out var spanish))
                 {
                     if (text.Data.SequenceEqual(spanish.Data.Span))
                         continue;
@@ -163,7 +215,7 @@ public sealed unsafe class Msq : IDisposable
                     else
                         value->String = (byte*)Native(spanish);
                 }
-                else if (Dialogue.Contains(args.AddonName) && plain.Length > 20)
+                else if (story && Dialogue.Contains(args.AddonName) && plain.Length > 20)
                 {
                     Report($"Sin traducir (MSQ): {plain}");
                 }
@@ -179,13 +231,15 @@ public sealed unsafe class Msq : IDisposable
 
     private void OnArrayUpdate(AddonEvent type, AddonArgs args)
     {
-        if (!enabled() || !clientState.IsLoggedIn)
+        var story = config.On(config.Story);
+        var windows = config.On(config.Interface);
+
+        if ((!story && !windows) || !clientState.IsLoggedIn)
             return;
 
         try
         {
             var strings = AtkStage.Instance()->GetStringArrayData(Arrays[args.AddonName]);
-            var table = Lookup();
 
             for (var i = 0; strings is not null && i < strings->Size; i++)
             {
@@ -197,14 +251,14 @@ public sealed unsafe class Msq : IDisposable
                 var text = value.AsReadOnlySeStringSpan().ExtractText();
                 var plain = Normalize(text);
 
-                if (diagnostics() && plain.Any(char.IsLetter))
+                if (config.Diagnostics && plain.Any(char.IsLetter))
                     Report($"[diag] {args.AddonName} arreglo[{i}]: {value.AsReadOnlySeStringSpan().ToMacroString()}");
 
                 // managed: the array keeps its own copy; suppressUpdates: we are already inside the update.
-                if (table.TryGetValue(plain, out var spanish))
+                if (Find(plain, story, windows, out var spanish))
                     strings->SetValue(i, spanish.Data.Span, false, true, true);
                 // Kill objectives carry their count in the same string: "Slay ground squirrels. 0/3".
-                else if (Counter.Match(text) is { Success: true } counter && table.TryGetValue(Normalize(text[..counter.Index]), out spanish))
+                else if (Counter.Match(text) is { Success: true } counter && Find(Normalize(text[..counter.Index]), story, windows, out spanish))
                     strings->SetValue(i, ReadOnlySeString.FromMacroString(spanish.ToMacroString() + counter.Value).Data.Span, false, true, true);
             }
         }
@@ -220,17 +274,17 @@ public sealed unsafe class Msq : IDisposable
     // players write ("Yes", "Cancel") must stay as they wrote it.
     private void OnChat(IHandleableChatMessage message)
     {
-        if (!enabled() || message.Sender.ToString().Length != 0)
+        if (!config.On(config.System) || message.Sender.ToString().Length != 0)
             return;
 
         try
         {
             var plain = Normalize(message.Message.ToString());
 
-            if (diagnostics())
+            if (config.Diagnostics)
                 Report($"[diag] chat {message.LogKind}: {plain}");
 
-            if (Lookup().TryGetValue(plain, out var spanish))
+            if (Find(plain, true, true, out var spanish))
                 message.Message = spanish.ToDalamudString();
         }
         catch (Exception ex)
@@ -250,17 +304,17 @@ public sealed unsafe class Msq : IDisposable
 
     private void SwapToast(ref SeString message)
     {
-        if (!enabled())
+        if (!config.On(config.System))
             return;
 
         try
         {
             var plain = Normalize(message.TextValue);
 
-            if (diagnostics())
+            if (config.Diagnostics)
                 Report($"[diag] toast: {plain}");
 
-            if (Lookup().TryGetValue(plain, out var spanish))
+            if (Find(plain, true, true, out var spanish))
                 message = spanish.ToDalamudString();
             else if (plain.Length > 20)
                 Report($"Sin traducir (toast): {plain}");
@@ -279,7 +333,7 @@ public sealed unsafe class Msq : IDisposable
     // the diagnostics show the text arriving in AtkValues.
     private void OnSubtitleDraw(AddonEvent type, AddonArgs args)
     {
-        if (!enabled() || table is null)
+        if (!config.On(config.Story) || table is null)
             return;
 
         try
@@ -299,7 +353,7 @@ public sealed unsafe class Msq : IDisposable
                 if (plain.Length == 0)
                     continue;
 
-                if (diagnostics())
+                if (config.Diagnostics)
                     Report($"[diag] {args.AddonName} nodo {node->NodeId}: {plain}");
 
                 if (table.TryGetValue(plain, out var spanish))
@@ -327,6 +381,9 @@ public sealed unsafe class Msq : IDisposable
         var assembly = Assembly.GetExecutingAssembly();
         var lines = 0;
         Dictionary<string, ReadOnlySeString>? dutyRows = null;
+        failures = 0;
+        firstFailure = null;
+        builds++;
 
         foreach (var resource in assembly.GetManifestResourceNames().Where(n => n.StartsWith("msq.")))
         {
@@ -350,40 +407,75 @@ public sealed unsafe class Msq : IDisposable
                 if (parts.Length != 2 || !english.TryGetValue(duty ? parts[0][DutyPrefix(resource).Length..] : parts[0], out var en))
                     continue;
 
-                var enText = evaluator.Evaluate(en, [], ClientLanguage.English).ExtractText();
-                var esMacro = parts[1];
-
-                // The speaker label travels apart from the line: translate both, without the prefix.
-                if (SpeakerPrefix.Match(enText) is { Success: true } enSpeaker && SpeakerPrefix.Match(esMacro) is { Success: true } esSpeaker)
+                // A broken line (a macro the parser rejects) skips that line, not the whole table.
+                try
                 {
-                    result.TryAdd(Normalize(enSpeaker.Groups[1].Value), evaluator.EvaluateMacroString(esSpeaker.Groups[1].Value, [], ClientLanguage.English));
-                    enText = enText[enSpeaker.Length..];
-                    esMacro = esMacro[esSpeaker.Length..];
-                }
+                    var enMacro = en.ToMacroString();
+                    var enFilled = FillUnset(enMacro);
+                    var enText = (enFilled == enMacro
+                        ? evaluator.Evaluate(en, [], ClientLanguage.English)
+                        : evaluator.EvaluateMacroString(enFilled, [], ClientLanguage.English)).ExtractText();
+                    var esMacro = parts[1];
 
-                result.TryAdd(Normalize(enText), evaluator.EvaluateMacroString(esMacro, [], ClientLanguage.English));
-                lines++;
+                    // The speaker label travels apart from the line: translate both, without the prefix.
+                    if (SpeakerPrefix.Match(enText) is { Success: true } enSpeaker && SpeakerPrefix.Match(esMacro) is { Success: true } esSpeaker)
+                    {
+                        result.TryAdd(Normalize(enSpeaker.Groups[1].Value), Evaluate(esSpeaker.Groups[1].Value));
+                        enText = enText[enSpeaker.Length..];
+                        esMacro = esMacro[esSpeaker.Length..];
+                    }
+
+                    result.TryAdd(Normalize(enText), Evaluate(esMacro));
+                    lines++;
+                }
+                catch (Exception ex)
+                {
+                    Fail(parts[0], ex);
+                }
             }
         }
 
-        log.Info($"MSQ: {lines} líneas en español listas para este personaje");
-        return Plain(result);
+        Plain(result, false);
+        log.Info($"MSQ: {lines} líneas en español listas para este personaje (armado n.º {builds} desde que cargó el plugin; "
+            + (firstFailure is null ? "sin errores)" : $"{failures} con error, la primera: {firstFailure})"));
+        return result;
+    }
+
+    private ReadOnlySeString Evaluate(string macro) => evaluator.EvaluateMacroString(FillUnset(macro), [], ClientLanguage.English);
+
+    // "[gnum74==0]" → "[0==0]" when the game has not set gnum74: the same 0 the evaluator would read, without its error.
+    private string FillUnset(string macro) => GlobalNumber.Replace(macro, m =>
+        int.Parse(m.Groups[1].Value) - 1 is var i && (i >= globalCount || unset.Contains(i)) ? "0" : m.Value);
+
+    private void Fail(string key, Exception ex)
+    {
+        failures++;
+        firstFailure ??= $"{key}: {ex.Message}";
     }
 
     // Generic NPCs ("Carriage Driver") name the speaker from their own row, not from the line;
-    // window labels (ui.ConfigKey.tsv) are plain English too.
-    private Dictionary<string, ReadOnlySeString> Plain(Dictionary<string, ReadOnlySeString> result)
+    // window labels (ui.ConfigKey.tsv, with windowLabels) are plain English too.
+    private Dictionary<string, ReadOnlySeString> Plain(Dictionary<string, ReadOnlySeString> result, bool windowLabels)
     {
         var assembly = Assembly.GetExecutingAssembly();
 
-        foreach (var resource in assembly.GetManifestResourceNames().Where(n => n == "npc.tsv" || n.StartsWith("ui.")))
+        foreach (var resource in assembly.GetManifestResourceNames().Where(n => windowLabels ? n.StartsWith("ui.") : n == "npc.tsv"))
         {
             using var plain = new StreamReader(assembly.GetManifestResourceStream(resource)!);
 
             foreach (var line in plain.ReadToEnd().Split('\n').Skip(1))
             {
-                if (line.TrimEnd('\r').Split('\t') is [var en, var es])
-                    result.TryAdd(Normalize(en), evaluator.EvaluateMacroString(es, [], ClientLanguage.English));
+                if (line.TrimEnd('\r').Split('\t') is not [var en, var es])
+                    continue;
+
+                try
+                {
+                    result.TryAdd(Normalize(en), Evaluate(es));
+                }
+                catch (Exception ex)
+                {
+                    Fail(en, ex);
+                }
             }
         }
 

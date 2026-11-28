@@ -15,6 +15,10 @@ public static partial class Spanish
 {
     private static readonly List<string> duplicates = [];
 
+    // Keys from Lines.Interface and Lines.MainCommand. Up here with duplicates: Build fills both,
+    // and static fields are set in the order they are written.
+    private static readonly HashSet<string> interfaceKeys = [];
+
     /// <summary>Keys added more than once across the Lines.*.cs files.</summary>
     public static IReadOnlyList<string> Duplicates => duplicates;
 
@@ -201,6 +205,12 @@ public static partial class Spanish
     /// </summary>
     public static readonly IReadOnlyDictionary<string, string> Lines = Build();
 
+    /// <summary>
+    /// Whether a text tooltip is an interface hint (main menu, online status, markers) rather than
+    /// a status: both arrive the same way, and each follows its own switch in the options window.
+    /// </summary>
+    public static bool IsInterface(string text) => text.Split('\n').Any(l => interfaceKeys.Contains(Template(l)));
+
     private static Dictionary<string, string> Build()
     {
         var lines = new Dictionary<string, string>();
@@ -214,8 +224,14 @@ public static partial class Spanish
         Generic(Add);
         Role(Add);
         General(Add);
-        MainCommand(Add);
-        Interface(Add);
+        void AddInterface(string english, string spanish)
+        {
+            Add(english, spanish);
+            interfaceKeys.Add(english);
+        }
+
+        MainCommand(AddInterface);
+        Interface(AddInterface);
         Status(Add);
         Blm(Add);
         Whm(Add);

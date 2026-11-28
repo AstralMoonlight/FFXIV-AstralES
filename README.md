@@ -485,7 +485,7 @@ Las ventanas del juego ya muestran en español la mayor parte de su texto fijo: 
 
 | Comando | Qué hace |
 |---|---|
-| `/astrales` | Activa o desactiva la traducción. |
+| `/astrales` | Abre las opciones, donde eliges qué se traduce: habilidades y rasgos, estados, misiones e historia, ventanas y menús, y mensajes del sistema. Cada opción se guarda al hacer clic. También se abre con el engranaje de AstralES en `/xlplugins`. |
 | `/astrales diag` | Activa o desactiva el diagnóstico en `/xllog`. |
 
 ## Reportar un error
