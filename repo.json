@@ -32,8 +32,8 @@
         "Author":  "AstralMoonlight",
         "Name":  "Mudfish Auto",
         "InternalName":  "MudfishAuto",
-        "AssemblyVersion":  "1.0.0.0",
-        "Description":  "Vigila el ping de Mudfish hacia el data center actual. Si sube por encima de la media o hay pérdida de paquetes, o si cambias de región, aplica la ruta que Mudfish recomienda. Requiere Mudfish abierto en modo simple. Comando: /mudfish",
+        "AssemblyVersion":  "1.1.0.0",
+        "Description":  "Al iniciar pone Mudfish en selección automática de nodos. Después vigila el ping de Mudfish hacia el data center actual. Si sube por encima de la media o hay pérdida de paquetes, o si cambias de región, aplica la ruta que Mudfish recomienda. Requiere Mudfish abierto en modo simple. Comando: /mudfish",
         "ApplicableVersion":  "any",
         "RepoUrl":  "https://github.com/AstralMoonlight/FFXIV-MudfishAuto",
         "Tags":  [
@@ -54,6 +54,6 @@
         "DownloadLinkUpdate":  "https://github.com/AstralMoonlight/FFXIV-MudfishAuto/releases/latest/download/latest.zip",
         "IsHide":  false,
         "IsTestingExclusive":  false,
-        "LastUpdate":  1795912900
+        "LastUpdate":  1795916063
     }
 ]
