@@ -27,7 +27,10 @@ $manifest | Add-Member IsHide $false
 $manifest | Add-Member IsTestingExclusive $false
 $manifest | Add-Member LastUpdate ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
 
-$json = ConvertTo-Json -InputObject @($manifest) -Depth 5
+# repo.json también lista otros plugins (Mudfish Auto): solo se reemplaza la entrada de AstralES.
+$current = Get-Content "$PSScriptRoot/repo.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+$list = @($manifest) + @($current | Where-Object { $_.InternalName -ne $manifest.InternalName })
+$json = ConvertTo-Json -InputObject $list -Depth 5
 [IO.File]::WriteAllText("$PSScriptRoot/repo.json", $json, (New-Object Text.UTF8Encoding $false))
 
 git add -A
